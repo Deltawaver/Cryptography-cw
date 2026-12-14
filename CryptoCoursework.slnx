@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CryptoCoursework.Client/CryptoCoursework.Client.csproj" />
+    <Project Path="src/CryptoCoursework.Cryptography/CryptoCoursework.Cryptography.csproj" />
+    <Project Path="src/CryptoCoursework.Server/CryptoCoursework.Server.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/CryptoCoursework.Tests/CryptoCoursework.Tests.csproj" />
+  </Folder>
+</Solution>
