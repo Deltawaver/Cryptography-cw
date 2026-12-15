@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using CryptoCoursework.Server.Storage;
 
 namespace CryptoCoursework.Server.Auth;
 
@@ -10,10 +11,9 @@ internal sealed class UserStore
 {
     private readonly string directory;
 
-    public UserStore(IConfiguration configuration, IWebHostEnvironment environment)
+    public UserStore(StorageRoot root)
     {
-        string root = configuration["Storage:Root"] ?? "App_Data";
-        directory = Path.Combine(Path.GetFullPath(root, environment.ContentRootPath), "users");
+        directory = Path.Combine(root.DirectoryPath, "users");
         Directory.CreateDirectory(directory);
     }
 
