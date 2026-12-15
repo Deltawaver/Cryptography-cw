@@ -42,18 +42,19 @@ internal sealed class ServerApi(HttpClient client)
             ?? throw new InvalidDataException("Сервер не вернул список файлов.");
     }
 
-    public async Task UploadAsync(string name, string encryptedPath)
+    public async Task UploadAsync(string name, string encryptedPath, CancellationToken cancellationToken)
     {
         await using FileStream input = OpenFile(encryptedPath, FileMode.Open, FileAccess.Read);
         using var content = new StreamContent(input);
         content.Headers.ContentType = new MediaTypeHeaderValue(BinaryContentType);
-        using HttpResponseMessage response = await client.PutAsync(FileAddress(name), content);
+        using HttpResponseMessage response = await client.PutAsync(FileAddress(name), content, cancellationToken);
         CheckFileResponse(response);
     }
 
-    public async Task DownloadAsync(string name, string encryptedPath)
+    public async Task DownloadAsync(string name, string encryptedPath, CancellationToken cancellationToken)
     {
-        using var timeout = new CancellationTokenSource(client.Timeout);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(client.Timeout);
         using HttpResponseMessage response = await client.GetAsync(FileAddress(name),
             HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         CheckFileResponse(response);
@@ -82,7 +83,7 @@ internal sealed class ServerApi(HttpClient client)
 
     private static string FileAddress(string name)
     {
-        if (name is "." or ".." || name.Contains('/') || name.Contains('\\'))
+        if (name is "" or "." or ".." || name.Contains('/') || name.Contains('\\'))
         {
             throw new ArgumentException("Введите имя файла без папок.");
         }

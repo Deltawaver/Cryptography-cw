@@ -55,9 +55,9 @@ internal sealed class ConsoleMenu(ServerApi api)
                 Console.WriteLine("Ошибка: сервер не ответил вовремя.");
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
-                or FormatException or CryptographicException or InvalidDataException or JsonException)
+                or FormatException or CryptographicException or InvalidDataException or JsonException or NotSupportedException)
             {
-                Console.WriteLine($"Ошибка: {error.Message}");
+                Console.WriteLine($"Ошибка: {DescribeLocalError(error)}");
             }
         }
     }
@@ -84,7 +84,7 @@ internal sealed class ConsoleMenu(ServerApi api)
                 await DownloadAsync();
                 break;
             case "6":
-                await api.DeleteAsync(ReadRequired("Имя файла: "));
+                await api.DeleteAsync(ReadStoredName());
                 Console.WriteLine("Удаление завершено.");
                 break;
             case "7":
@@ -122,7 +122,7 @@ internal sealed class ConsoleMenu(ServerApi api)
 
     private async Task UploadAsync()
     {
-        string inputPath = ReadRequired("Путь к исходному файлу: ");
+        string inputPath = ReadLocalPath("Путь к исходному файлу: ");
         string name = ReadLine($"Имя на сервере [{Path.GetFileName(inputPath)}]: ").Trim();
         if (name.Length == 0)
         {
@@ -136,27 +136,33 @@ internal sealed class ConsoleMenu(ServerApi api)
             _ => throw new ArgumentException("Выберите 1 или 2.")
         };
 
-        await WithTransferAsync(async (temporary, key) =>
+        await WithTransferAsync(async (temporary, key, cancellationToken) =>
         {
-            await FileCipher.EncryptAsync(inputPath, temporary, algorithm, key);
-            await api.UploadAsync(name, temporary);
+            await FileCipher.EncryptAsync(inputPath, temporary, algorithm, key, cancellationToken);
+            await api.UploadAsync(name, temporary, cancellationToken);
+            Console.WriteLine("Файл загружен.");
         });
-        Console.WriteLine("Файл загружен.");
     }
 
     private async Task DownloadAsync()
     {
-        string name = ReadRequired("Имя файла на сервере: ");
-        string outputPath = ReadRequired("Путь для сохранения: ");
-        await WithTransferAsync(async (temporary, key) =>
+        string name = ReadStoredName();
+        string outputPath = ReadLocalPath("Путь для сохранения: ");
+
+        if (File.Exists(outputPath) || Directory.Exists(outputPath))
         {
-            await api.DownloadAsync(name, temporary);
-            await FileCipher.DecryptAsync(temporary, outputPath, key);
+            throw new ArgumentException("По этому пути уже существует файл или папка.");
+        }
+
+        await WithTransferAsync(async (temporary, key, cancellationToken) =>
+        {
+            await api.DownloadAsync(name, temporary, cancellationToken);
+            await FileCipher.DecryptAsync(temporary, outputPath, key, cancellationToken);
+            Console.WriteLine("Файл скачан и расшифрован.");
         });
-        Console.WriteLine("Файл скачан и расшифрован.");
     }
 
-    private static async Task WithTransferAsync(Func<string, byte[], Task> transfer)
+    private static async Task WithTransferAsync(Func<string, byte[], CancellationToken, Task> transfer)
     {
         string hex = ReadSecret("Ключ файла (64 шестнадцатеричных символа): ").Trim();
         if (hex.Length != 2 * FileCipher.KeySize || !hex.All(Uri.IsHexDigit))
@@ -165,18 +171,59 @@ internal sealed class ConsoleMenu(ServerApi api)
         }
 
         byte[] key = Convert.FromHexString(hex);
+        using var cancellation = new CancellationTokenSource();
+        void CancelTransfer(object? sender, ConsoleCancelEventArgs args)
+        {
+            args.Cancel = true;
+            cancellation.Cancel();
+        }
+
         DirectoryInfo? directory = null;
+        Console.CancelKeyPress += CancelTransfer;
         try
         {
             directory = Directory.CreateTempSubdirectory("CryptoCoursework-");
-            await transfer(Path.Combine(directory.FullName, "transfer.ccw"), key);
+            await transfer(Path.Combine(directory.FullName, "transfer.ccw"), key, cancellation.Token);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            Console.WriteLine("Передача отменена.");
         }
         finally
         {
+            Console.CancelKeyPress -= CancelTransfer;
             CryptographicOperations.ZeroMemory(key);
             directory?.Delete(recursive: true);
         }
     }
+
+    private static string ReadStoredName()
+    {
+        string value = ReadRequired("Имя или путь из списка файлов: ");
+        return value.StartsWith('/') ? value[1..] : value;
+    }
+
+    private static string ReadLocalPath(string prompt)
+    {
+        string value = ReadRequired(prompt);
+        if (value.Length >= 2 && value[0] == '"' && value[^1] == '"')
+        {
+            value = value[1..^1];
+        }
+
+        return value.Length > 0 ? value : throw new ArgumentException("Укажите путь к файлу.");
+    }
+
+    private static string DescribeLocalError(Exception error) => error switch
+    {
+        FileNotFoundException => "Исходный файл не найден.",
+        DirectoryNotFoundException => "Папка по указанному пути не найдена.",
+        UnauthorizedAccessException => "Нет доступа к файлу или папке.",
+        CryptographicException => "Проверьте ключ. Возможно, зашифрованный файл повреждён.",
+        InvalidDataException or JsonException => "Получены данные в неверном формате.",
+        NotSupportedException => "Этот формат пути или данных не поддерживается.",
+        _ => error.Message
+    };
 
     private static Credentials ReadCredentials() => new(ReadRequired("Логин: "), ReadSecret("Пароль: "));
 
