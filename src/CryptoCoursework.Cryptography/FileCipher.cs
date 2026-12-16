@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 
 namespace CryptoCoursework.Cryptography;
@@ -10,17 +11,29 @@ public static class FileCipher
     private const int SaltSize = 16;
     private const int TagSize = 32;
     private const int AlgorithmOffset = 4;
-    private const int SaltOffset = AlgorithmOffset + 1;
-    private const int HeaderPrefixSize = SaltOffset + SaltSize;
-
-    private static ReadOnlySpan<byte> Magic => "CCW1"u8;
+    private static ReadOnlySpan<byte> LegacyMagic => "CCW1"u8;
+    private static ReadOnlySpan<byte> Magic => "CCW2"u8;
 
     public static Task EncryptAsync(string sourcePath, string destinationPath, FileCipherAlgorithm algorithm,
-        ReadOnlyMemory<byte> key, CancellationToken cancellationToken = default)
+        ReadOnlyMemory<byte> key, CancellationToken cancellationToken = default) =>
+        EncryptFileAsync(sourcePath, destinationPath, algorithm, FileCipherMode.Cbc, key, legacy: true, cancellationToken);
+
+    public static Task EncryptAsync(string sourcePath, string destinationPath, FileCipherAlgorithm algorithm,
+        FileCipherMode mode, ReadOnlyMemory<byte> key, CancellationToken cancellationToken = default) =>
+        EncryptFileAsync(sourcePath, destinationPath, algorithm, mode, key, legacy: false, cancellationToken);
+
+    private static Task EncryptFileAsync(string sourcePath, string destinationPath, FileCipherAlgorithm algorithm,
+        FileCipherMode mode, ReadOnlyMemory<byte> key, bool legacy, CancellationToken cancellationToken)
     {
         int blockSize = GetBlockSize(algorithm);
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
+
+        byte[] header = CreateHeader(algorithm, mode, blockSize, legacy);
         return TransformFileAsync(sourcePath, destinationPath, key,
-            (source, destination) => EncryptCoreAsync(source, destination, algorithm, blockSize, key, cancellationToken),
+            (source, destination) => EncryptCoreAsync(source, destination, header, mode, blockSize, key, cancellationToken),
             cancellationToken);
     }
 
@@ -69,35 +82,48 @@ public static class FileCipher
         }
     }
 
-    private static async Task EncryptCoreAsync(FileStream input, FileStream output, FileCipherAlgorithm algorithm,
-        int blockSize, ReadOnlyMemory<byte> key, CancellationToken cancellationToken)
+    private static byte[] CreateHeader(FileCipherAlgorithm algorithm, FileCipherMode mode, int blockSize, bool legacy)
     {
-        byte[] header = new byte[HeaderPrefixSize + blockSize];
-        Magic.CopyTo(header);
+        int prefixSize = AlgorithmOffset + (legacy ? 1 : 2);
+        byte[] header = new byte[prefixSize + GetHeaderSuffixSize(mode, blockSize)];
+        (legacy ? LegacyMagic : Magic).CopyTo(header);
         header[AlgorithmOffset] = (byte)algorithm;
-        RandomNumberGenerator.Fill(header.AsSpan(SaltOffset));
+        if (!legacy)
+        {
+            header[AlgorithmOffset + 1] = (byte)mode;
+        }
 
-        using IncrementalHash mac = CreateFileKeys(key.Span, header.AsSpan(SaltOffset, SaltSize), algorithm,
-            out IBlockCipher cipher);
+        RandomNumberGenerator.Fill(header.AsSpan(prefixSize));
+        if (mode == FileCipherMode.RandomDelta)
+        {
+            // An odd step has a full period modulo the power-of-two counter range.
+            header[^1] |= 1;
+        }
+
+        return header;
+    }
+
+    private static async Task EncryptCoreAsync(FileStream input, FileStream output, byte[] header,
+        FileCipherMode mode, int blockSize, ReadOnlyMemory<byte> key, CancellationToken cancellationToken)
+    {
+        using IncrementalHash mac = CreateFileKeys(key.Span, header, mode, blockSize, out BlockModeTransform transform);
         mac.AppendData(header);
         await output.WriteAsync(header, cancellationToken);
 
         byte[] block = new byte[blockSize];
-        byte[] previous = header[HeaderPrefixSize..];
+        byte[] encrypted = new byte[blockSize];
         int count;
         do
         {
-            count = await input.ReadAtLeastAsync(block, blockSize, false,
-                cancellationToken: cancellationToken);
+            count = await input.ReadAtLeastAsync(block, blockSize, false, cancellationToken);
             if (count < blockSize)
             {
                 block.AsSpan(count).Fill((byte)(blockSize - count));
             }
 
-            XorBlock(block, previous);
-            cipher.EncryptBlock(block, previous);
-            mac.AppendData(previous);
-            await output.WriteAsync(previous, cancellationToken);
+            transform.Transform(block, encrypted, encrypt: true);
+            mac.AppendData(encrypted);
+            await output.WriteAsync(encrypted, cancellationToken);
         }
         while (count == blockSize);
 
@@ -107,33 +133,15 @@ public static class FileCipher
     private static async Task DecryptCoreAsync(FileStream input, FileStream output, ReadOnlyMemory<byte> key,
         CancellationToken cancellationToken)
     {
-        byte[] prefix = new byte[HeaderPrefixSize];
-        if (input.Length < prefix.Length || await input.ReadAtLeastAsync(prefix, prefix.Length,
-            false, cancellationToken: cancellationToken) != prefix.Length
-            || !prefix.AsSpan(0, Magic.Length).SequenceEqual(Magic))
-        {
-            throw new InvalidDataException("The file header is invalid.");
-        }
-
-        var algorithm = (FileCipherAlgorithm)prefix[AlgorithmOffset];
-        if (algorithm is not (FileCipherAlgorithm.Rc5 or FileCipherAlgorithm.Twofish))
-        {
-            throw new InvalidDataException("The file uses an unknown cipher.");
-        }
-
-        int blockSize = GetBlockSize(algorithm);
-        long ciphertextLength = input.Length - prefix.Length - blockSize - TagSize;
+        var (header, mode, blockSize) = await ReadHeaderAsync(input, cancellationToken);
+        long ciphertextLength = input.Length - header.Length - TagSize;
         if (ciphertextLength < blockSize || ciphertextLength % blockSize != 0)
         {
             throw new InvalidDataException("The encrypted file has an invalid length.");
         }
 
-        using IncrementalHash mac = CreateFileKeys(key.Span, prefix.AsSpan(SaltOffset, SaltSize), algorithm,
-            out IBlockCipher cipher);
-        byte[] previous = new byte[blockSize];
-        await input.ReadExactlyAsync(previous, cancellationToken);
-        mac.AppendData(prefix);
-        mac.AppendData(previous);
+        using IncrementalHash mac = CreateFileKeys(key.Span, header, mode, blockSize, out BlockModeTransform transform);
+        mac.AppendData(header);
 
         byte[] block = new byte[blockSize];
         byte[] plaintext = new byte[blockSize];
@@ -141,11 +149,7 @@ public static class FileCipher
         {
             await input.ReadExactlyAsync(block, cancellationToken);
             mac.AppendData(block);
-            cipher.DecryptBlock(block, plaintext);
-            XorBlock(plaintext, previous);
-            (block, previous) = (previous, block);
-
-            // Keep the last block for padding validation after checking the tag.
+            transform.Transform(block, plaintext, encrypt: false);
             if (remaining > blockSize)
             {
                 await output.WriteAsync(plaintext, cancellationToken);
@@ -168,17 +172,65 @@ public static class FileCipher
         await output.WriteAsync(plaintext.AsMemory(0, blockSize - padding), cancellationToken);
     }
 
-    private static IncrementalHash CreateFileKeys(ReadOnlySpan<byte> key, ReadOnlySpan<byte> salt,
-        FileCipherAlgorithm algorithm, out IBlockCipher cipher)
+    private static async Task<(byte[] Header, FileCipherMode Mode, int BlockSize)> ReadHeaderAsync(
+        FileStream input, CancellationToken cancellationToken)
     {
+        // The extra byte belongs to the salt in CCW1 and to the mode field in CCW2.
+        byte[] prefix = new byte[AlgorithmOffset + 2];
+        if (await input.ReadAtLeastAsync(prefix, prefix.Length, false, cancellationToken) != prefix.Length)
+        {
+            throw new InvalidDataException("The file header is invalid.");
+        }
+
+        bool legacy = prefix.AsSpan(0, AlgorithmOffset).SequenceEqual(LegacyMagic);
+        if (!legacy && !prefix.AsSpan(0, AlgorithmOffset).SequenceEqual(Magic))
+        {
+            throw new InvalidDataException("The file header is invalid.");
+        }
+
+        var algorithm = (FileCipherAlgorithm)prefix[AlgorithmOffset];
+        if (!Enum.IsDefined(algorithm))
+        {
+            throw new InvalidDataException("The file uses an unknown cipher.");
+        }
+
+        FileCipherMode mode = legacy ? FileCipherMode.Cbc : (FileCipherMode)prefix[AlgorithmOffset + 1];
+        if (!Enum.IsDefined(mode))
+        {
+            throw new InvalidDataException("The file uses an unknown mode.");
+        }
+
+        int blockSize = GetBlockSize(algorithm);
+        int prefixSize = AlgorithmOffset + (legacy ? 1 : 2);
+        byte[] header = new byte[prefixSize + GetHeaderSuffixSize(mode, blockSize)];
+        prefix.CopyTo(header, 0);
+        int rest = header.Length - prefix.Length;
+        if (await input.ReadAtLeastAsync(header.AsMemory(prefix.Length), rest, false, cancellationToken) != rest)
+        {
+            throw new InvalidDataException("The file header is truncated.");
+        }
+
+        if (mode == FileCipherMode.RandomDelta && (header[^1] & 1) == 0)
+        {
+            throw new InvalidDataException("The RandomDelta step must be odd.");
+        }
+
+        return (header, mode, blockSize);
+    }
+
+    private static IncrementalHash CreateFileKeys(ReadOnlySpan<byte> key, ReadOnlySpan<byte> header,
+        FileCipherMode mode, int blockSize, out BlockModeTransform transform)
+    {
+        int prefixSize = AlgorithmOffset + (header[..AlgorithmOffset].SequenceEqual(LegacyMagic) ? 1 : 2);
+        ReadOnlySpan<byte> iv = mode == FileCipherMode.Ecb ? [] : header.Slice(prefixSize + SaltSize, blockSize);
+        ulong step = mode == FileCipherMode.RandomDelta ? BinaryPrimitives.ReadUInt64BigEndian(header[^sizeof(ulong)..]) : 1;
         Span<byte> derived = stackalloc byte[2 * KeySize];
-        Span<byte> context = stackalloc byte[Magic.Length + 1];
-        Magic.CopyTo(context);
-        context[^1] = (byte)algorithm;
         try
         {
-            HKDF.DeriveKey(HashAlgorithmName.SHA256, key, derived, salt, context);
-            cipher = algorithm == FileCipherAlgorithm.Rc5 ? new Rc5(derived[..16]) : new Twofish(derived[..KeySize]);
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, key, derived, header.Slice(prefixSize, SaltSize), header[..prefixSize]);
+            IBlockCipher cipher = (FileCipherAlgorithm)header[AlgorithmOffset] == FileCipherAlgorithm.Rc5
+                ? new Rc5(derived[..16]) : new Twofish(derived[..KeySize]);
+            transform = new BlockModeTransform(cipher, mode, iv, step);
             return IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, derived[KeySize..]);
         }
         finally
@@ -187,18 +239,13 @@ public static class FileCipher
         }
     }
 
+    private static int GetHeaderSuffixSize(FileCipherMode mode, int blockSize) =>
+        SaltSize + (mode == FileCipherMode.Ecb ? 0 : blockSize) + (mode == FileCipherMode.RandomDelta ? sizeof(ulong) : 0);
+
     private static int GetBlockSize(FileCipherAlgorithm algorithm) => algorithm switch
     {
         FileCipherAlgorithm.Rc5 => 8,
         FileCipherAlgorithm.Twofish => 16,
         _ => throw new ArgumentOutOfRangeException(nameof(algorithm))
     };
-
-    private static void XorBlock(Span<byte> block, ReadOnlySpan<byte> previous)
-    {
-        for (int index = 0; index < block.Length; index++)
-        {
-            block[index] ^= previous[index];
-        }
-    }
 }

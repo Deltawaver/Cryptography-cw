@@ -136,9 +136,23 @@ internal sealed class ConsoleMenu(ServerApi api)
             _ => throw new ArgumentException("Выберите 1 или 2.")
         };
 
+        Console.WriteLine("1 — ECB (демонстрация), 2 — CBC, 3 — PCBC, 4 — CFB");
+        Console.WriteLine("5 — OFB, 6 — CTR, 7 — RandomDelta");
+        FileCipherMode mode = ReadLine("Режим [2 — CBC]: ").Trim() switch
+        {
+            "1" => FileCipherMode.Ecb,
+            "" or "2" => FileCipherMode.Cbc,
+            "3" => FileCipherMode.Pcbc,
+            "4" => FileCipherMode.Cfb,
+            "5" => FileCipherMode.Ofb,
+            "6" => FileCipherMode.Ctr,
+            "7" => FileCipherMode.RandomDelta,
+            _ => throw new ArgumentException("Выберите режим от 1 до 7.")
+        };
+
         await WithTransferAsync(async (temporary, key, cancellationToken) =>
         {
-            await FileCipher.EncryptAsync(inputPath, temporary, algorithm, key, cancellationToken);
+            await FileCipher.EncryptAsync(inputPath, temporary, algorithm, mode, key, cancellationToken);
             await api.UploadAsync(name, temporary, cancellationToken);
             Console.WriteLine("Файл загружен.");
         });
